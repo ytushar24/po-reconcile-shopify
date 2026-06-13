@@ -1,0 +1,178 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// One record per merchant Shopify store
+model Shop {
+  id              String   @id @default(cuid())
+  shopDomain      String   @unique // e.g. "mystore.myshopify.com"
+  accessToken     String // Shopify OAuth access token — encrypted at rest
+  planName        String   @default("free") // "free" | "growth" | "pro"
+  billingId       String? // Shopify subscription ID
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  purchaseOrders  PurchaseOrder[]
+  suppliers       Supplier[]
+  invoices        SupplierInvoice[]
+  reconciliations Reconciliation[]
+}
+
+// Synced from Shopify — represents one order placed with a supplier
+model PurchaseOrder {
+  id               String    @id @default(cuid())
+  shopId           String
+  shop             Shop      @relation(fields: [shopId], references: [id])
+  shopifyPOId      String // Shopify's internal ID for this PO
+  shopifyPONumber  String // Human-readable e.g. "PO-1001"
+  supplierId       String?
+  supplier         Supplier? @relation(fields: [supplierId], references: [id])
+  supplierName     String // Denormalized for display
+  status           String // "open" | "closed" | "cancelled"
+  currency         String    @default("INR")
+  totalAmount      Decimal   @db.Decimal(12, 2)
+  noteFromMerchant String?
+  orderedAt        DateTime
+  expectedArrival  DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  syncedAt         DateTime  @default(now()) // Last time synced from Shopify
+
+  lineItems       POLineItem[]
+  reconciliations Reconciliation[]
+
+  @@unique([shopId, shopifyPOId])
+  @@index([shopId, status])
+}
+
+// Each product line inside a Purchase Order
+model POLineItem {
+  id               String        @id @default(cuid())
+  purchaseOrderId  String
+  purchaseOrder    PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  shopifyVariantId String? // Shopify product variant ID
+  sku              String? // Stock Keeping Unit — product code
+  productTitle     String
+  variantTitle     String? // e.g. "Blue / Medium"
+  quantityOrdered  Int
+  quantityReceived Int           @default(0)
+  unitCost         Decimal       @db.Decimal(10, 2) // Agreed price per unit
+  totalCost        Decimal       @db.Decimal(12, 2) // quantityOrdered × unitCost
+
+  @@index([purchaseOrderId])
+}
+
+// Supplier master — one per vendor
+model Supplier {
+  id        String   @id @default(cuid())
+  shopId    String
+  shop      Shop     @relation(fields: [shopId], references: [id])
+  name      String
+  email     String?
+  phone     String?
+  address   String?
+  gstNumber String? // GST registration (important for Indian merchants)
+  notes     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  purchaseOrders PurchaseOrder[]
+  invoices       SupplierInvoice[]
+
+  @@unique([shopId, name])
+}
+
+// A supplier invoice uploaded by the merchant
+model SupplierInvoice {
+  id               String    @id @default(cuid())
+  shopId           String
+  shop             Shop      @relation(fields: [shopId], references: [id])
+  supplierId       String?
+  supplier         Supplier? @relation(fields: [supplierId], references: [id])
+  invoiceNumber    String? // As printed on the invoice
+  invoiceDate      DateTime?
+  supplierName     String // From the invoice itself
+  currency         String    @default("INR")
+  totalAmount      Decimal?  @db.Decimal(12, 2) // As printed on invoice
+  gstAmount        Decimal?  @db.Decimal(12, 2)
+  fileName         String // Stored file name
+  filePath         String // Path on disk or Azure Blob URL
+  fileSize         Int // In bytes
+  mimeType         String // "application/pdf" or "image/jpeg" etc
+  rawExtractedText String?   @db.Text // Full text Claude extracted from PDF
+  parseStatus      String    @default("pending") // "pending"|"processing"|"done"|"failed"
+  parseError       String? // Error message if parsing failed
+  uploadedAt       DateTime  @default(now())
+  parsedAt         DateTime?
+
+  lineItems       InvoiceLineItem[]
+  reconciliations Reconciliation[]
+}
+
+// Each line item extracted from a supplier invoice by Claude
+model InvoiceLineItem {
+  id             String          @id @default(cuid())
+  invoiceId      String
+  invoice        SupplierInvoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  description    String // Raw description from invoice
+  sku            String? // Claude tries to extract/match this
+  quantityBilled Decimal         @db.Decimal(10, 2)
+  unitPrice      Decimal         @db.Decimal(10, 2) // Price charged per unit
+  totalPrice     Decimal         @db.Decimal(12, 2) // quantityBilled × unitPrice
+  taxAmount      Decimal?        @db.Decimal(10, 2)
+  hsnCode        String? // HSN/SAC code (Indian GST requirement)
+  confidence     Float? // 0-1, Claude's confidence in extraction
+
+  @@index([invoiceId])
+}
+
+// One reconciliation = one PO matched against one Invoice
+model Reconciliation {
+  id              String          @id @default(cuid())
+  shopId          String
+  shop            Shop            @relation(fields: [shopId], references: [id])
+  purchaseOrderId String
+  purchaseOrder   PurchaseOrder   @relation(fields: [purchaseOrderId], references: [id])
+  invoiceId       String
+  invoice         SupplierInvoice @relation(fields: [invoiceId], references: [id])
+  status          String // "pending"|"reviewed"|"disputed"|"approved"
+  totalPOAmount   Decimal         @db.Decimal(12, 2)
+  totalInvAmount  Decimal         @db.Decimal(12, 2)
+  totalDifference Decimal         @db.Decimal(12, 2) // Positive = overcharged
+  summary         String?         @db.Text // Plain-English AI summary
+  merchantNotes   String?
+  reportPath      String? // Path to generated dispute report PDF
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  discrepancies Discrepancy[]
+}
+
+// Each individual mismatch found between PO and Invoice
+model Discrepancy {
+  id               String         @id @default(cuid())
+  reconciliationId String
+  reconciliation   Reconciliation @relation(fields: [reconciliationId], references: [id], onDelete: Cascade)
+  type             String // "price_mismatch"|"qty_mismatch"|"extra_item"|"missing_item"
+  severity         String // "low"|"medium"|"high"
+  sku              String?
+  productName      String
+  // PO values
+  poQty            Decimal?       @db.Decimal(10, 2)
+  poUnitPrice      Decimal?       @db.Decimal(10, 2)
+  poTotal          Decimal?       @db.Decimal(12, 2)
+  // Invoice values
+  invQty           Decimal?       @db.Decimal(10, 2)
+  invUnitPrice     Decimal?       @db.Decimal(10, 2)
+  invTotal         Decimal?       @db.Decimal(12, 2)
+  // Calculated impact
+  financialImpact  Decimal        @db.Decimal(12, 2) // Positive = merchant overcharged
+  description      String // Human-readable explanation of this discrepancy
+
+  @@index([reconciliationId])
+}
